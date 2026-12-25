@@ -1,0 +1,50 @@
+# RustCord 0.4.58 + stream.patch (stream picture in picture in the game overlay), Windows x64.
+# The source comes from the official repository, VRonGitHub/RustCord.
+name: RustCord PiP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: VRonGitHub/RustCord
+          ref: 358c6dc0c680078f2dae6f3255059c249d4172ec
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          path: pip
+          persist-credentials: false
+
+      - name: Add the Stream widget
+        shell: bash
+        run: |
+          git -C pip show HEAD:stream.patch > "$RUNNER_TEMP/stream.patch"
+          git apply --cached "$RUNNER_TEMP/stream.patch"
+          git checkout-index -f -a
+          git diff --cached --stat
+
+      - name: Install NASM
+        run: |
+          choco install nasm --no-progress -y
+          "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build the installer
+        shell: cmd
+        run: build-installer.cmd
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: RustCord-PiP
+          path: dist/RustCordSetup-*.exe
+          if-no-files-found: error
