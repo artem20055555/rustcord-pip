@@ -1,0 +1,536 @@
+diff --git a/apps/rustcord/i18n/ru.json b/apps/rustcord/i18n/ru.json
+index ac4b487..7cb7a87 100644
+--- a/apps/rustcord/i18n/ru.json
++++ b/apps/rustcord/i18n/ru.json
+@@ -927,2 +927,3 @@
+   "Connecting (network)…": "Подключение (сеть)…",
++  "Connecting to the stream…": "Подключение к стриму…",
+   "Connecting…": "Подключение…",
+@@ -3583,2 +3584,3 @@
+   "Strawberry Lemonade": "Земляничный лимонад",
++  "Stream": "Стрим",
+   "Stream Attenuation": "Приглушение стрима",
+@@ -3741,2 +3743,3 @@
+   "The stream is full.": "Трансляция заполнена.",
++  "The stream you're watching, over your game": "Стрим, который вы смотрите, поверх игры",
+   "The theme is made for a see-through window, so what is behind RustCord shows through its panels.": "Тема сделана для прозрачного окна, поэтому то, что находится за RustCord, просвечивает сквозь его панели.",
+@@ -4258,2 +4261,3 @@
+   "Watch Video": "Смотреть видео",
++  "Watch a stream to see it here.": "Включите чей-нибудь стрим, и он появится здесь.",
+   "Watch the video to win {reward}!": "Посмотрите видео, чтобы получить награду «{reward}»!",
+diff --git a/apps/rustcord/i18n/uk.json b/apps/rustcord/i18n/uk.json
+index 3f2a9f7..82966d4 100644
+--- a/apps/rustcord/i18n/uk.json
++++ b/apps/rustcord/i18n/uk.json
+@@ -927,2 +927,3 @@
+   "Connecting (network)…": "Підключення (мережа)…",
++  "Connecting to the stream…": "Підключення до стріму…",
+   "Connecting…": "Підключення...",
+@@ -3580,2 +3581,3 @@
+   "Strawberry Lemonade": "Полуничний лимонад",
++  "Stream": "Стрім",
+   "Stream Attenuation": "Приглушення трансляції",
+@@ -3738,2 +3740,3 @@
+   "The stream is full.": "Трансляція заповнена.",
++  "The stream you're watching, over your game": "Стрім, який ви дивитеся, поверх гри",
+   "The theme is made for a see-through window, so what is behind RustCord shows through its panels.": "Оформлення створене для прозорого вікна, тому те, що знаходиться за RustCord, просвічує крізь його панелі.",
+@@ -4255,2 +4258,3 @@
+   "Watch Video": "Дивитися відео",
++  "Watch a stream to see it here.": "Увімкніть чийсь стрім, і він з’явиться тут.",
+   "Watch the video to win {reward}!": "Дивитися це відео, щоб виграти {reward}!",
+diff --git a/apps/rustcord/src/overlay/mod.rs b/apps/rustcord/src/overlay/mod.rs
+index b7ec3a6..a139359 100644
+--- a/apps/rustcord/src/overlay/mod.rs
++++ b/apps/rustcord/src/overlay/mod.rs
+@@ -7,2 +7,7 @@
+ //!
++//! The Stream widget plays the stream you're watching, picture in picture. The
++//! overlay's thread takes the decoder's newest picture itself, some 30 times
++//! a second, and in game redraws only that window; nothing of it runs while
++//! no stream is being watched or the widget is off.
++//!
+ //! Discord draws its overlay inside the game. RustCord doesn't go near the
+@@ -60,3 +65,3 @@ use discord::model::{Id, User};
+ use eframe::egui;
+-use model::{Action, Chat, ImageKey, Line, Member, Model, Notice, NoticeKind, Voice};
++use model::{Action, Chat, ImageKey, Line, Member, Model, Notice, NoticeKind, Stream, Voice};
+ use std::collections::{HashMap, VecDeque};
+@@ -102,2 +107,4 @@ pub struct Overlay {
+     sent: Option<u64>,
++    /// The connection (`Watching::gen`) whose stream the thread was last given.
++    stream: Option<u64>,
+     /// Pictures asked for: loading, sent, or failed (`None`).
+@@ -352,2 +359,3 @@ impl RustCord {
+         }
++        self.overlay_stream();
+         let hash = self.overlay_hash();
+@@ -363,2 +371,17 @@ impl RustCord {
+ 
++    /// Hands the overlay's thread the stream you're watching, once it or its
++    /// connection changes. (Weak: the overlay never keeps a stream open.)
++    fn overlay_stream(&mut self) {
++        let wanted = self.voice_ui.prefs.overlay_widgets.stream.on;
++        let watch = self.focused_watch().filter(|_| wanted).and_then(|w| Some((w.gen, Arc::downgrade(w.handle.as_ref()?))));
++        let gen = watch.as_ref().map(|(gen, _)| *gen);
++        if gen == self.overlay.stream {
++            return;
++        }
++        self.overlay.stream = gen;
++        if let Some(w) = &self.overlay.window {
++            w.send(Cmd::Stream(watch.map(|(_, handle)| Box::new(move || handle.upgrade()?.latest_frame()) as thread::Feed)));
++        }
++    }
++
+     /// Starts the overlay's thread (a game came to the front) or ends it,
+@@ -369,3 +392,3 @@ impl RustCord {
+         // (A new thread has none of what the last one was sent.)
+-        (o.config, o.target, o.sent) = (None, None, None);
++        (o.config, o.target, o.sent, o.stream) = (None, None, None, None);
+         o.images.clear();
+@@ -468,2 +491,10 @@ impl RustCord {
+             Action::Disconnect => self.leave_voice(),
++            // In the Stream widget: the game stays in front.
++            Action::Watch(user) if self.voice_ui.prefs.overlay_widgets.stream.on => {
++                self.watch_stream(user);
++                // (Of several, the one just picked.)
++                if self.watching.iter().any(|w| w.streamer == user) {
++                    self.focus_stream(Some(user));
++                }
++            }
+             Action::Watch(user) => {
+@@ -616,3 +647,7 @@ impl RustCord {
+         }
+-        (self.overlay.unlocked, self.self_mute, self.self_deaf, self.camera.on.is_some(), self.go_live.is_some()).hash(&mut h);
++        prefs.overlay_widgets.stream_width.to_bits().hash(&mut h);
++        if let Some(w) = self.focused_watch() {
++            self.overlay_member_ref(w.channel, w.streamer).name.hash(&mut h);
++        }
++        (self.watching.is_empty(), self.overlay.unlocked, self.self_mute, self.self_deaf, self.camera.on.is_some(), self.go_live.is_some()).hash(&mut h);
+         for n in &self.overlay.notices {
+@@ -685,2 +720,3 @@ impl RustCord {
+             chat: None,
++            stream: self.focused_watch().map(|w| Stream { name: self.overlay_member(w.channel, w.streamer).name }),
+             notices: self.overlay.notices.iter().cloned().collect(),
+diff --git a/apps/rustcord/src/overlay/model.rs b/apps/rustcord/src/overlay/model.rs
+index 90f03f4..93949e8 100644
+--- a/apps/rustcord/src/overlay/model.rs
++++ b/apps/rustcord/src/overlay/model.rs
+@@ -28,2 +28,3 @@ pub struct Model {
+     pub chat: Option<Chat>,
++    pub stream: Option<Stream>,
+     /// Newest last.
+@@ -65,2 +66,10 @@ pub struct Member {
+ 
++/// The stream you're watching. (Its picture goes to the overlay's thread by
++/// itself: `Cmd::Stream`.)
++#[derive(Clone, Default)]
++pub struct Stream {
++    /// Whose it is.
++    pub name: String,
++}
++
+ /// The overlay chat's channel.
+@@ -122,3 +131,4 @@ pub enum Action {
+     Disconnect,
+-    /// Watch this member's stream (in RustCord's window).
++    /// Watch this member's stream (in the Stream widget, or in RustCord's
++    /// window when that is turned off).
+     Watch(Id),
+diff --git a/apps/rustcord/src/overlay/raster.rs b/apps/rustcord/src/overlay/raster.rs
+index 1c8aa5d..93bb8a6 100644
+--- a/apps/rustcord/src/overlay/raster.rs
++++ b/apps/rustcord/src/overlay/raster.rs
+@@ -12,3 +12,3 @@
+ use eframe::egui::epaint::textures::TexturesDelta;
+-use eframe::egui::epaint::{ClippedPrimitive, ImageData, Primitive, TextureId, Vertex};
++use eframe::egui::epaint::{ClippedPrimitive, Color32, ColorImage, ImageData, Primitive, TextureId, Vertex};
+ use std::collections::HashMap;
+@@ -132,2 +132,67 @@ pub fn draw(primitives: &[ClippedPrimitive], textures: &Textures, ppp: f32, targ
+ 
++/// A video frame scaled to `width` × `height`, up to 3 × 3 samples a pixel:
++/// even, and cheap enough to do for every frame. `put` gets each pixel's
++/// place and colour. False for a frame without a picture.
++fn scale(frame: &voice::VideoFrame, width: usize, height: usize, mut put: impl FnMut(usize, usize, [u8; 3])) -> bool {
++    let (fw, fh) = (frame.width as usize, frame.height as usize);
++    if fw == 0 || fh == 0 || width == 0 || height == 0 || frame.rgba.len() < fw * fh * 4 {
++        return false;
++    }
++    // Where along an axis the samples for each pixel are taken.
++    let samples = |from: usize, to: usize| {
++        let n = from.div_ceil(to).clamp(1, 3);
++        let at: Vec<usize> = (0..to * n).map(|i| (2 * i + 1) * from / (2 * to * n)).collect();
++        (n, at)
++    };
++    let ((nx, xs), (ny, ys)) = (samples(fw, width), samples(fh, height));
++    let count = (nx * ny) as u32;
++    for (y, rows) in ys.chunks_exact(ny).enumerate() {
++        for (x, columns) in xs.chunks_exact(nx).enumerate() {
++            let mut sum = [0u32; 3];
++            for row in rows {
++                for column in columns {
++                    let i = (row * fw + column) * 4;
++                    for (s, c) in sum.iter_mut().zip(&frame.rgba[i..i + 3]) {
++                        *s += u32::from(*c);
++                    }
++                }
++            }
++            put(x, y, sum.map(|s| ((s + count / 2) / count) as u8));
++        }
++    }
++    true
++}
++
++/// A video frame as a picture for egui.
++pub fn shrink(frame: &voice::VideoFrame, width: usize, height: usize) -> Option<ColorImage> {
++    let mut pixels = Vec::with_capacity(width * height);
++    scale(frame, width, height, |_, _, [r, g, b]| pixels.push(Color32::from_rgb(r, g, b))).then_some(ColorImage { size: [width, height], pixels })
++}
++
++/// Puts a video frame straight into a window, over what was at `at` ([left,
++/// top, right, bottom] in the overlay's pixels), its corners rounded.
++pub fn video(frame: &voice::VideoFrame, at: [i32; 4], rounding: f32, target: &mut Target) {
++    let [left, top] = [at[0] - target.origin[0], at[1] - target.origin[1]];
++    let (w, h) = ((at[2] - at[0]).max(0) as usize, (at[3] - at[1]).max(0) as usize);
++    // How much of a pixel is inside the rounded corners.
++    let cover = |x: usize, y: usize| {
++        let out = |v: usize, size: usize| {
++            let v = v as f32 + 0.5;
++            (rounding - v.min(size as f32 - v)).max(0.0)
++        };
++        let (dx, dy) = (out(x, w), out(y, h));
++        if dx > 0.0 && dy > 0.0 { (rounding - dx.hypot(dy) + 0.5).clamp(0.0, 1.0) } else { 1.0 }
++    };
++    scale(frame, w, h, |x, y, [r, g, b]| {
++        let (tx, ty) = (left + x as i32, top + y as i32);
++        if tx < 0 || ty < 0 || tx >= target.width as i32 || ty >= target.height as i32 {
++            return;
++        }
++        let i = (ty as usize * target.width + tx as usize) * 4;
++        let c = cover(x, y);
++        let pixel = if c >= 1.0 { [b, g, r, 255] } else { [b, g, r, 255].map(|v| (f32::from(v) * c).round() as u8) };
++        target.bgra[i..i + 4].copy_from_slice(&pixel);
++    });
++}
++
+ /// A vertex in the target's pixels.
+diff --git a/apps/rustcord/src/overlay/thread.rs b/apps/rustcord/src/overlay/thread.rs
+index bd8b0ee..b238d18 100644
+--- a/apps/rustcord/src/overlay/thread.rs
++++ b/apps/rustcord/src/overlay/thread.rs
+@@ -25,2 +25,11 @@ pub struct Config {
+ 
++/// Gives the newest picture of the stream you're watching.
++pub type Feed = Box<dyn Fn() -> Option<voice::VideoFrame> + Send>;
++
++/// How often the stream's newest picture is taken: 30 times a second on
++/// Windows, whose timers go off every 15.6 ms (a little sooner than the second
++/// of those). Unlocked, each one is a frame of the whole screen: half as often.
++const VIDEO: Duration = Duration::from_millis(28);
++const VIDEO_UNLOCKED: Duration = Duration::from_millis(60);
++
+ pub enum Cmd {
+@@ -32,2 +41,4 @@ pub enum Cmd {
+     Image(ImageKey, Arc<egui::ColorImage>),
++    /// The stream you're watching now, or none.
++    Stream(Option<Feed>),
+     Unlock(bool),
+@@ -134,2 +145,4 @@ struct Gui {
+     images: HashMap<ImageKey, egui::TextureHandle>,
++    /// The stream's picture (its size as drawn).
++    video: Option<egui::TextureHandle>,
+     start: Instant,
+@@ -157,3 +170,3 @@ impl Gui {
+         ctx.tessellation_options_mut(|o| o.feathering_size_in_pixels = 1.0 - 1.0e-6);
+-        Self { ctx, state: ui::State::default(), textures: Textures::default(), images: HashMap::new(), start: Instant::now(), events: Vec::new() }
++        Self { ctx, state: ui::State::default(), textures: Textures::default(), images: HashMap::new(), video: None, start: Instant::now(), events: Vec::new() }
+     }
+@@ -175,2 +188,11 @@ pub struct Core<P: Platform> {
+     pictures: HashMap<ImageKey, Arc<egui::ColorImage>>,
++    feed: Option<Feed>,
++    /// The stream's picture shown last, and where in game: its window (in
++    /// `layers`) and its rectangle in the screen's pixels.
++    video_seq: Option<u64>,
++    video_at: Option<(usize, [i32; 4])>,
++    /// The shape (in pixels) a whole frame was last asked for.
++    video_shape: Option<[u32; 2]>,
++    /// When egui wants its next frame (the stream's come sooner).
++    egui_due: Option<Instant>,
+     unlocked: bool,
+@@ -205,2 +227,7 @@ impl<P: Platform> Core<P> {
+             pictures: HashMap::new(),
++            feed: None,
++            video_seq: None,
++            video_at: None,
++            video_shape: None,
++            egui_due: None,
+             unlocked: false,
+@@ -253,2 +280,10 @@ impl<P: Platform> Core<P> {
+             }
++            Cmd::Stream(feed) => {
++                self.feed = feed;
++                self.video_seq = None;
++                if let Some(gui) = &mut self.gui {
++                    gui.video = None;
++                }
++                self.request_frame();
++            }
+             Cmd::Unlock(on) => self.set_unlocked(on),
+@@ -325,4 +360,7 @@ impl<P: Platform> Core<P> {
+     pub fn frame(&mut self) {
+-        self.frame_due = false;
++        if !std::mem::take(&mut self.frame_due) && self.video_frame() {
++            return;
++        }
+         self.platform.frame_in(None);
++        (self.video_at, self.egui_due) = (None, None);
+         let (Some(model), Some(screen)) = (self.model.clone(), self.screen) else {
+@@ -339,2 +377,4 @@ impl<P: Platform> Core<P> {
+         let unlocked = self.unlocked;
++        // The stream's newest picture, for egui at the size it was last drawn.
++        let picture = self.feed.as_ref().filter(|_| model.layout.stream.on).and_then(|newest| newest());
+         let modifiers = self.platform.modifiers();
+@@ -342,2 +382,16 @@ impl<P: Platform> Core<P> {
+         let [w, h] = screen.size;
++        if let Some(f) = picture.as_ref().filter(|f| self.video_seq != Some(f.seq) || gui.video.is_none()) {
++            let width = ((gui.state.stream_width() * screen.ppp).round() as usize).clamp(16, w.max(16) as usize);
++            let height = (width * f.height as usize / f.width.max(1) as usize).clamp(1, h.max(1) as usize);
++            // (Locked, only its shape is used.)
++            if unlocked || gui.video.as_ref().is_none_or(|t| t.size() != [width, height]) {
++                if let Some(image) = raster::shrink(f, width, height) {
++                    match &mut gui.video {
++                        Some(t) => t.set(image, egui::TextureOptions::LINEAR),
++                        None => gui.video = Some(gui.ctx.load_texture("overlay-stream", image, egui::TextureOptions::LINEAR)),
++                    }
++                }
++            }
++            self.video_seq = Some(f.seq);
++        }
+         let mut raw = egui::RawInput {
+@@ -354,5 +408,5 @@ impl<P: Platform> Core<P> {
+         let mut out = ui::Output::default();
+-        let Gui { ctx, state, images, .. } = gui;
++        let Gui { ctx, state, images, video, .. } = gui;
+         let image = |key: ImageKey| images.get(&key).map(egui::TextureHandle::id);
+-        let input = ui::Input { model: &model, unlocked, image: &image, now, refused: self.refused, fullscreen: self.fullscreen };
++        let input = ui::Input { model: &model, unlocked, image: &image, now, refused: self.refused, fullscreen: self.fullscreen, video: video.as_ref().map(egui::TextureHandle::id) };
+         let full = ctx.run(raw, |ctx| out = ui::show(ctx, state, &input));
+@@ -368,2 +422,3 @@ impl<P: Platform> Core<P> {
+         };
++        let video_rect = out.video.filter(|_| !unlocked).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y].map(|v| (v * screen.ppp).round() as i32));
+         while self.layers.len() < rects.len() {
+@@ -390,2 +445,6 @@ impl<P: Platform> Core<P> {
+             raster::draw(&primitives, &gui.textures, full.pixels_per_point, &mut raster::Target { bgra: pixels, width: pw, height: ph, origin: [rect[0], rect[1]] });
++            if let (Some(at), Some(f)) = (video_rect.filter(|v| v[0] >= rect[0] && v[1] >= rect[1] && v[2] <= rect[2] && v[3] <= rect[3]), &picture) {
++                raster::video(f, at, ui::STREAM_ROUNDING * screen.ppp, &mut raster::Target { bgra: pixels, width: pw, height: ph, origin: [rect[0], rect[1]] });
++                self.video_at = Some((i, at));
++            }
+             slot.layer.show(&screen, rect);
+@@ -425,5 +484,47 @@ impl<P: Platform> Core<P> {
+             self.request_frame();
+-        } else if delay < Duration::from_secs(60) {
+-            self.platform.frame_in(Some(delay));
++            return;
++        }
++        let delay = Some(delay).filter(|d| *d < Duration::from_secs(60));
++        self.egui_due = delay.map(|d| Instant::now() + d);
++        // A stream on screen, or about to be, keeps the frames coming.
++        let video = (self.feed.is_some() && model.stream.is_some() && model.layout.stream.on && (unlocked || model.layout.stream.pinned)).then_some(match (&picture, unlocked) {
++            // (Still connecting.)
++            (None, _) => Duration::from_millis(250),
++            (_, true) => VIDEO_UNLOCKED,
++            (_, false) => VIDEO,
++        });
++        if let Some(d) = delay.into_iter().chain(video).min() {
++            self.platform.frame_in(Some(d));
++        }
++    }
++
++    /// In game, the stream's next picture goes straight into its window, and
++    /// nothing else is drawn. False when a whole frame is due instead.
++    fn video_frame(&mut self) -> bool {
++        let now = Instant::now();
++        let (Some((i, at)), Some(newest), Some(screen)) = (self.video_at, &self.feed, self.screen) else { return false };
++        if self.unlocked || self.egui_due.is_some_and(|due| due <= now) {
++            return false;
++        }
++        if let Some(f) = newest().filter(|f| self.video_seq != Some(f.seq)) {
++            // The streamer changed what they share, and its shape with it.
++            let height = (at[2] - at[0]) as f32 * f.height as f32 / f.width.max(1) as f32;
++            if (height - (at[3] - at[1]) as f32).abs() > 3.0 * screen.ppp && self.video_shape != Some([f.width, f.height]) {
++                self.video_shape = Some([f.width, f.height]);
++                if let Some(gui) = &mut self.gui {
++                    gui.video = None;
++                }
++                return false;
++            }
++            let Some(slot) = self.layers.get_mut(i) else { return false };
++            let rect = slot.rect;
++            let (width, height) = ((rect[2] - rect[0]) as usize, (rect[3] - rect[1]) as usize);
++            let Some(pixels) = slot.layer.pixels(width, height) else { return false };
++            raster::video(&f, at, ui::STREAM_ROUNDING * screen.ppp, &mut raster::Target { bgra: pixels, width, height, origin: [rect[0], rect[1]] });
++            slot.layer.show(&screen, rect);
++            self.video_seq = Some(f.seq);
+         }
++        let wait = self.egui_due.map_or(VIDEO, |due| due.saturating_duration_since(now).min(VIDEO));
++        self.platform.frame_in(Some(wait));
++        true
+     }
+diff --git a/apps/rustcord/src/overlay/ui.rs b/apps/rustcord/src/overlay/ui.rs
+index 40e7a14..847f324 100644
+--- a/apps/rustcord/src/overlay/ui.rs
++++ b/apps/rustcord/src/overlay/ui.rs
+@@ -69,2 +69,4 @@ pub struct State {
+     drag: Option<(Kind, Vec2)>,
++    /// The stream is being resized by its corner.
++    resizing: bool,
+     /// Notifications closed here (until RustCord's list drops them).
+@@ -78,2 +80,9 @@ pub struct State {
+ 
++impl State {
++    /// The Stream widget's width in points.
++    pub fn stream_width(&self) -> f32 {
++        self.layout.stream_width.max(STREAM_LEAST)
++    }
++}
++
+ /// What a frame is drawn from.
+@@ -89,2 +98,4 @@ pub struct Input<'a> {
+     pub fullscreen: bool,
++    /// The watched stream's picture, once there is one.
++    pub video: Option<TextureId>,
+ }
+@@ -98,2 +109,5 @@ pub struct Output {
+     pub islands: Vec<(Rect, bool)>,
++    /// Where the stream's picture is. Locked, it isn't drawn here: the
++    /// thread puts each new one straight there.
++    pub video: Option<Rect>,
+     /// Lock the overlay (its close button, a click on the dimmed game).
+@@ -112,3 +126,3 @@ pub fn show(ctx: &egui::Context, state: &mut State, input: &Input) -> Output {
+         state.heard = Some(input.model.layout);
+-        if state.drag.is_none() {
++        if state.drag.is_none() && !state.resizing {
+             state.layout = input.model.layout;
+@@ -122,2 +136,3 @@ pub fn show(ctx: &egui::Context, state: &mut State, input: &Input) -> Output {
+         state.drag = None;
++        state.resizing = false;
+     }
+@@ -257,2 +272,3 @@ fn describe(kind: Kind) -> (&'static str, &'static str, &'static str) {
+         Kind::Chat => (icon::CHAT, tr("Chat"), tr("Chat without leaving your game")),
++        Kind::Stream => (crate::golive::SCREEN, tr("Stream"), tr("The stream you're watching, over your game")),
+     }
+@@ -282,2 +298,3 @@ fn widget(ctx: &egui::Context, state: &mut State, input: &Input, kind: Kind, out
+         Kind::Chat => unlocked && input.model.chat.is_some(),
++        Kind::Stream => unlocked || input.model.stream.is_some(),
+     };
+@@ -308,2 +325,3 @@ fn widget(ctx: &egui::Context, state: &mut State, input: &Input, kind: Kind, out
+             Kind::Chat => chat(ui, state, input, out),
++            Kind::Stream => stream(ui, state, input, hovered, out),
+         });
+@@ -512,2 +530,61 @@ fn voice_widget(ui: &mut Ui, input: &Input, flipped: bool, out: &mut Output) {
+ 
++/// The Stream widget's rounded corners, in points.
++pub const STREAM_ROUNDING: f32 = 8.0;
++/// The least it can be resized to.
++const STREAM_LEAST: f32 = 200.0;
++
++/// The stream you're watching. Unlocked, the corner away from the screen's
++/// edges it is held to resizes it.
++fn stream(ui: &mut Ui, state: &mut State, input: &Input, hovered: bool, out: &mut Output) {
++    let screen = ui.ctx().screen_rect();
++    let picture = input.video.filter(|_| input.model.stream.is_some());
++    let aspect = picture.and_then(|t| ui.ctx().tex_manager().read().meta(t).map(|m| m.size[0] as f32 / m.size[1].max(1) as f32)).unwrap_or(16.0 / 9.0).clamp(0.25, 4.0);
++    let most = (screen.width() * 0.75).min(screen.height() * 0.75 * aspect).max(STREAM_LEAST);
++    let width = state.layout.stream_width.clamp(STREAM_LEAST, most).round();
++    let (rect, _) = ui.allocate_exact_size(vec2(width, (width / aspect).round()), Sense::hover());
++    match picture {
++        Some(t) => {
++            out.video = Some(rect);
++            if input.unlocked {
++                egui::Image::new((t, rect.size())).rounding(STREAM_ROUNDING).paint_at(ui, rect);
++            }
++        }
++        None => {
++            ui.painter().rect_filled(rect, STREAM_ROUNDING, SURFACE);
++            let text = if input.model.stream.is_some() { tr("Connecting to the stream…") } else { tr("Watch a stream to see it here.") };
++            ui.painter().text(rect.center() - vec2(0.0, 16.0), Align2::CENTER_CENTER, crate::golive::SCREEN, icon_font(24.0), TEXT_MUTED);
++            ui.painter().text(rect.center() + vec2(0.0, 14.0), Align2::CENTER_CENTER, text, FontId::proportional(12.0), TEXT_MUTED);
++        }
++    }
++    if !input.unlocked {
++        return;
++    }
++    let place = state.layout.stream;
++    if let Some(s) = &input.model.stream {
++        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 32.0), vec2(width - 16.0, 24.0))), |ui| {
++            pill(ui, |ui| {
++                ui.add(egui::Label::new(egui::RichText::new(&s.name).font(medium(12.0)).color(TEXT_DEFAULT)).truncate());
++            });
++        });
++    }
++    let corner = pos2(if place.right { rect.left() } else { rect.right() }, if place.bottom { rect.top() } else { rect.bottom() });
++    let inward = vec2(if place.right { 1.0 } else { -1.0 }, if place.bottom { 1.0 } else { -1.0 });
++    let grip = ui.interact(Rect::from_two_pos(corner, corner + inward * 22.0), Id::new("overlay_stream_grip"), Sense::drag());
++    if hovered || state.resizing {
++        for reach in [8.0, 14.0] {
++            let from = corner + inward * 4.0;
++            ui.painter().line_segment([from + vec2(inward.x * reach, 0.0), from + vec2(0.0, inward.y * reach)], Stroke::new(2.0_f32, Color32::from_white_alpha(200)));
++        }
++    }
++    let grip = grip.on_hover_cursor(if place.right == place.bottom { CursorIcon::ResizeNwSe } else { CursorIcon::ResizeNeSw });
++    if grip.dragged() {
++        state.resizing = true;
++        let wider = grip.drag_delta().x * -inward.x;
++        state.layout.stream_width = (width + wider).clamp(STREAM_LEAST, most);
++        ui.ctx().request_repaint();
++    } else if std::mem::take(&mut state.resizing) {
++        out.actions.push(Action::Layout(state.layout));
++    }
++}
++
+ /// The Quick Actions widget: your call's status, then mute, deafen,
+diff --git a/apps/rustcord/src/ui/settings.rs b/apps/rustcord/src/ui/settings.rs
+index 6218045..5c83894 100644
+--- a/apps/rustcord/src/ui/settings.rs
++++ b/apps/rustcord/src/ui/settings.rs
+@@ -4066,2 +4066,3 @@ impl RustCord {
+                 OverlayWidgetKind::Chat => ("Chat", "Chat without leaving your game"),
++                OverlayWidgetKind::Stream => ("Stream", "The stream you're watching, over your game"),
+             };
+diff --git a/apps/rustcord/src/voice_call.rs b/apps/rustcord/src/voice_call.rs
+index b861a8a..b97ad03 100644
+--- a/apps/rustcord/src/voice_call.rs
++++ b/apps/rustcord/src/voice_call.rs
+@@ -252,2 +252,4 @@ pub enum OverlayWidgetKind {
+     Chat,
++    /// The stream you're watching, picture in picture.
++    Stream,
+ }
+@@ -255,3 +257,3 @@ pub enum OverlayWidgetKind {
+ impl OverlayWidgetKind {
+-    pub const ALL: [Self; 4] = [Self::Voice, Self::QuickActions, Self::Notifications, Self::Chat];
++    pub const ALL: [Self; 5] = [Self::Voice, Self::QuickActions, Self::Notifications, Self::Chat, Self::Stream];
+ }
+@@ -292,2 +294,5 @@ pub struct OverlayLayout {
+     pub chat: OverlayWidget,
++    pub stream: OverlayWidget,
++    /// The stream's width in points (its height follows the picture).
++    pub stream_width: f32,
+ }
+@@ -302,2 +307,5 @@ impl Default for OverlayLayout {
+             chat: OverlayWidget { bottom: true, ..w },
++            // (Above Quick Actions.)
++            stream: OverlayWidget { pinned: true, right: true, bottom: true, y: 160.0, ..w },
++            stream_width: 400.0,
+         }
+@@ -313,2 +321,3 @@ impl OverlayLayout {
+             OverlayWidgetKind::Chat => &self.chat,
++            OverlayWidgetKind::Stream => &self.stream,
+         }
+@@ -322,2 +331,3 @@ impl OverlayLayout {
+             OverlayWidgetKind::Chat => &mut self.chat,
++            OverlayWidgetKind::Stream => &mut self.stream,
+         }
+@@ -333,2 +343,3 @@ impl OverlayLayout {
+         }
++        self.stream_width = fresh.stream_width;
+     }
