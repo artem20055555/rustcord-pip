@@ -1,4 +1,5 @@
-# RustCord 0.4.58 + stream.patch (stream picture in picture in the game overlay), Windows x64.
+# RustCord 0.4.58 + stream.patch (stream picture in picture in the game overlay)
+# + drag.patch (dragging widgets on Windows), Windows x64.
 # The source comes from the official repository, VRonGitHub/RustCord.
 name: RustCord PiP
 
@@ -27,8 +28,10 @@ jobs:
       - name: Add the Stream widget
         shell: bash
         run: |
-          git -C pip show HEAD:stream.patch > "$RUNNER_TEMP/stream.patch"
-          git apply --cached "$RUNNER_TEMP/stream.patch"
+          for p in stream drag; do
+            git -C pip show HEAD:$p.patch > "$RUNNER_TEMP/$p.patch"
+            git apply --cached "$RUNNER_TEMP/$p.patch"
+          done
           git checkout-index -f -a
           git diff --cached --stat
 
