@@ -1,0 +1,47 @@
+diff --git a/apps/rustcord/src/overlay/win.rs b/apps/rustcord/src/overlay/win.rs
+index ac2df6f..8c24141 100644
+--- a/apps/rustcord/src/overlay/win.rs
++++ b/apps/rustcord/src/overlay/win.rs
+@@ -490,2 +490,24 @@ fn modifiers() -> egui::Modifiers {
+ 
++/// Handles the mouse and keys that are waiting, before a frame. Windows hands
++/// out posted messages (`WM_FRAME`) ahead of input: while something moves, each
++/// frame posts the next one, and a dragged widget would never hear of the
++/// pointer again. (Up to one button: a press and its release each get a frame.)
++fn waiting_input() {
++    for (first, last) in [(WM_MOUSEFIRST, WM_MOUSELAST), (WM_KEYFIRST, WM_KEYLAST)] {
++        for _ in 0..64 {
++            let mut msg: MSG = unsafe { std::mem::zeroed() };
++            if unsafe { PeekMessageW(&mut msg, null_mut(), first, last, PM_REMOVE) } == 0 {
++                break;
++            }
++            unsafe {
++                TranslateMessage(&msg);
++                DispatchMessageW(&msg);
++            }
++            if first == WM_MOUSEFIRST && msg.message != WM_MOUSEMOVE {
++                break;
++            }
++        }
++    }
++}
++
+ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+@@ -496,8 +518,11 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
+         // (Unless a timer's frame came first.)
+-        WM_FRAME => with(|t| {
+-            if t.core.frame_due() {
+-                t.core.frame();
+-            }
+-        })
+-        .is_some(),
++        WM_FRAME => {
++            waiting_input();
++            with(|t| {
++                if t.core.frame_due() {
++                    t.core.frame();
++                }
++            })
++            .is_some()
++        }
+         WM_TIMER if wp == FRAME_TIMER => with(|t| t.core.frame()).is_some(),
