@@ -1,0 +1,361 @@
+diff --git a/apps/rustcord/src/overlay/mod.rs b/apps/rustcord/src/overlay/mod.rs
+index cf47c61..b8c99e3 100644
+--- a/apps/rustcord/src/overlay/mod.rs
++++ b/apps/rustcord/src/overlay/mod.rs
+@@ -65,3 +65,3 @@ use discord::model::{Id, User};
+ use eframe::egui;
+-use model::{Action, Browse, BrowseGuild, Chat, ImageKey, Line, Member, Model, Notice, NoticeKind, Voice};
++use model::{Action, Browse, BrowseGuild, Chat, ImageKey, Line, Member, Model, Notice, NoticeKind, Stream, Voice};
+ use std::collections::{HashMap, VecDeque};
+@@ -673,3 +673,3 @@ impl RustCord {
+         }
+-        prefs.overlay_widgets.stream_width.to_bits().hash(&mut h);
++        (prefs.overlay_widgets.stream_width.to_bits(), prefs.overlay_widgets.stream_clear.to_bits()).hash(&mut h);
+         if let Some(w) = self.focused_watch() {
+@@ -756,2 +756,3 @@ impl RustCord {
+             browse: None,
++            stream: self.focused_watch().map(|w| Stream { name: self.overlay_member(w.channel, w.streamer).name }),
+             notices: self.overlay.notices.iter().cloned().collect(),
+diff --git a/apps/rustcord/src/overlay/model.rs b/apps/rustcord/src/overlay/model.rs
+index 6976128..9ba0672 100644
+--- a/apps/rustcord/src/overlay/model.rs
++++ b/apps/rustcord/src/overlay/model.rs
+@@ -35,2 +35,3 @@ pub struct Model {
+     pub browse: Option<Browse>,
++    pub stream: Option<Stream>,
+     /// Newest last.
+diff --git a/apps/rustcord/src/overlay/raster.rs b/apps/rustcord/src/overlay/raster.rs
+index d606f0f..74657e5 100644
+--- a/apps/rustcord/src/overlay/raster.rs
++++ b/apps/rustcord/src/overlay/raster.rs
+@@ -133,2 +133,9 @@ pub fn draw(primitives: &[ClippedPrimitive], textures: &Textures, ppp: f32, targ
+ 
++/// Brightness, blueness and redness (limited-range BT.601, as streams are) as
++/// red, green and blue.
++fn rgb([y, u, v]: [u8; 3]) -> [u8; 3] {
++    let (y, u, v) = ((i32::from(y) - 16) * 298 + 128, i32::from(u) - 128, i32::from(v) - 128);
++    [y + 409 * v, y - 100 * u - 208 * v, y + 516 * u].map(|c| (c >> 8).clamp(0, 255) as u8)
++}
++
+ /// A video frame scaled to `width` × `height`, up to 3 × 3 samples a pixel:
+@@ -138,3 +145,6 @@ fn scale(frame: &voice::VideoFrame, width: usize, height: usize, mut put: impl F
+     let (fw, fh) = (frame.width as usize, frame.height as usize);
+-    if fw == 0 || fh == 0 || width == 0 || height == 0 || frame.rgba.len() < fw * fh * 4 {
++    let bytes = frame.bytes.as_slice();
++    let nv12 = frame.layout == voice::PixelLayout::Nv12;
++    let whole = if nv12 { fw % 2 == 0 && fh % 2 == 0 && bytes.len() >= fw * fh * 3 / 2 } else { bytes.len() >= fw * fh * 4 };
++    if fw == 0 || fh == 0 || width == 0 || height == 0 || !whole {
+         return false;
+@@ -149,2 +159,3 @@ fn scale(frame: &voice::VideoFrame, width: usize, height: usize, mut put: impl F
+     let count = (nx * ny) as u32;
++    let colors = fw * fh;
+     for (y, rows) in ys.chunks_exact(ny).enumerate() {
+@@ -154,5 +165,12 @@ fn scale(frame: &voice::VideoFrame, width: usize, height: usize, mut put: impl F
+                 for column in columns {
+-                    let i = (row * fw + column) * 4;
+-                    for (s, c) in sum.iter_mut().zip(&frame.rgba[i..i + 3]) {
+-                        *s += u32::from(*c);
++                    // (Brightness, blueness and redness, or red, green and blue.)
++                    let sample = if nv12 {
++                        let pair = colors + row / 2 * fw + column / 2 * 2;
++                        [bytes[row * fw + column], bytes[pair], bytes[pair + 1]]
++                    } else {
++                        let i = (row * fw + column) * 4;
++                        [bytes[i], bytes[i + 1], bytes[i + 2]]
++                    };
++                    for (s, c) in sum.iter_mut().zip(sample) {
++                        *s += u32::from(c);
+                     }
+@@ -160,3 +178,4 @@ fn scale(frame: &voice::VideoFrame, width: usize, height: usize, mut put: impl F
+             }
+-            put(x, y, sum.map(|s| ((s + count / 2) / count) as u8));
++            let mean = sum.map(|s| ((s + count / 2) / count) as u8);
++            put(x, y, if nv12 { rgb(mean) } else { mean });
+         }
+@@ -173,4 +192,5 @@ pub fn shrink(frame: &voice::VideoFrame, width: usize, height: usize) -> Option<
+ /// Puts a video frame straight into a window, over what was at `at` ([left,
+-/// top, right, bottom] in the overlay's pixels), its corners rounded.
+-pub fn video(frame: &voice::VideoFrame, at: [i32; 4], rounding: f32, target: &mut Target) {
++/// top, right, bottom] in the overlay's pixels), its corners rounded, as solid
++/// as `solid` (0 to 1).
++pub fn video(frame: &voice::VideoFrame, at: [i32; 4], rounding: f32, solid: f32, target: &mut Target) {
+     let [left, top] = [at[0] - target.origin[0], at[1] - target.origin[1]];
+@@ -192,3 +212,3 @@ pub fn video(frame: &voice::VideoFrame, at: [i32; 4], rounding: f32, target: &mu
+         let i = (ty as usize * target.width + tx as usize) * 4;
+-        let c = cover(x, y);
++        let c = cover(x, y) * solid;
+         let pixel = if c >= 1.0 { [b, g, r, 255] } else { [b, g, r, 255].map(|v| (f32::from(v) * c).round() as u8) };
+diff --git a/apps/rustcord/src/overlay/thread.rs b/apps/rustcord/src/overlay/thread.rs
+index b238d18..9469920 100644
+--- a/apps/rustcord/src/overlay/thread.rs
++++ b/apps/rustcord/src/overlay/thread.rs
+@@ -422,2 +422,3 @@ impl<P: Platform> Core<P> {
+         };
++        let solid = 1.0 - model.layout.stream_clear.clamp(0.0, ui::STREAM_CLEAREST);
+         let video_rect = out.video.filter(|_| !unlocked).map(|r| [r.min.x, r.min.y, r.max.x, r.max.y].map(|v| (v * screen.ppp).round() as i32));
+@@ -446,3 +447,3 @@ impl<P: Platform> Core<P> {
+             if let (Some(at), Some(f)) = (video_rect.filter(|v| v[0] >= rect[0] && v[1] >= rect[1] && v[2] <= rect[2] && v[3] <= rect[3]), &picture) {
+-                raster::video(f, at, ui::STREAM_ROUNDING * screen.ppp, &mut raster::Target { bgra: pixels, width: pw, height: ph, origin: [rect[0], rect[1]] });
++                raster::video(f, at, ui::STREAM_ROUNDING * screen.ppp, solid, &mut raster::Target { bgra: pixels, width: pw, height: ph, origin: [rect[0], rect[1]] });
+                 self.video_at = Some((i, at));
+@@ -518,2 +519,3 @@ impl<P: Platform> Core<P> {
+             }
++            let solid = 1.0 - self.model.as_ref().map_or(0.0, |m| m.layout.stream_clear.clamp(0.0, ui::STREAM_CLEAREST));
+             let Some(slot) = self.layers.get_mut(i) else { return false };
+@@ -522,3 +524,3 @@ impl<P: Platform> Core<P> {
+             let Some(pixels) = slot.layer.pixels(width, height) else { return false };
+-            raster::video(&f, at, ui::STREAM_ROUNDING * screen.ppp, &mut raster::Target { bgra: pixels, width, height, origin: [rect[0], rect[1]] });
++            raster::video(&f, at, ui::STREAM_ROUNDING * screen.ppp, solid, &mut raster::Target { bgra: pixels, width, height, origin: [rect[0], rect[1]] });
+             slot.layer.show(&screen, rect);
+diff --git a/apps/rustcord/src/overlay/ui.rs b/apps/rustcord/src/overlay/ui.rs
+index 079ad77..10524de 100644
+--- a/apps/rustcord/src/overlay/ui.rs
++++ b/apps/rustcord/src/overlay/ui.rs
+@@ -69,4 +69,9 @@ pub struct State {
+     drag: Option<(Kind, Vec2)>,
+-    /// The stream is being resized by its corner.
++    /// The stream is being resized by a corner, or changed with its sliders.
+     resizing: bool,
++    sliding: bool,
++    /// The shape of the stream's picture.
++    stream_aspect: f32,
++    /// The corner across from the one held, the width and the pointer when it was taken.
++    grip: Option<(Pos2, f32, f32)>,
+     /// Notifications closed here (until RustCord's list drops them).
+@@ -136,3 +141,3 @@ pub fn show(ctx: &egui::Context, state: &mut State, input: &Input) -> Output {
+         state.drag = None;
+-        state.resizing = false;
++        (state.resizing, state.sliding) = (false, false);
+     }
+@@ -297,2 +302,3 @@ fn widget(ctx: &egui::Context, state: &mut State, input: &Input, kind: Kind, out
+         Kind::Chat => input.model.chat.is_some() || (unlocked && input.model.chat_wanted),
++        Kind::Stream => unlocked || input.model.stream.is_some(),
+     };
+@@ -305,2 +311,11 @@ fn widget(ctx: &egui::Context, state: &mut State, input: &Input, kind: Kind, out
+     let anchor = pos2(if place.right { screen.right() - place.x } else { screen.left() + place.x }, if place.bottom { screen.bottom() - place.y } else { screen.top() + place.y });
++    // (An area held by its far edge is placed by its size a frame ago: the
++    // stream, whose size is known, would shake while it's resized.)
++    let (pivot, anchor) = if kind == Kind::Stream && state.stream_aspect > 0.0 {
++        let width = state.layout.stream_width.clamp(STREAM_LEAST, stream_most(screen, state.stream_aspect)).round();
++        let size = vec2(width, (width / state.stream_aspect).round()) + vec2(16.0, 16.0);
++        (Align2::LEFT_TOP, pos2(if place.right { anchor.x - size.x } else { anchor.x }, if place.bottom { anchor.y - size.y } else { anchor.y }))
++    } else {
++        (pivot, anchor)
++    };
+     let before = ctx.memory(|m| m.area_rect(area_id));
+@@ -309,4 +324,4 @@ fn widget(ctx: &egui::Context, state: &mut State, input: &Input, kind: Kind, out
+     let extras_id = Id::new(("overlay_extras", kind as u8));
+-    let near = |r: Option<Rect>| r.zip(pointer).is_some_and(|(r, p)| r.expand(4.0).contains(p));
+-    let hovered = unlocked && (dragging || near(before) || (near(ctx.memory(|m| m.area_rect(extras_id))) && before.is_some()));
++    let near = |r: Option<Rect>| r.zip(pointer).is_some_and(|(r, p)| r.expand(6.0).contains(p));
++    let hovered = unlocked && (dragging || (kind == Kind::Stream && state.resizing) || near(before) || (near(ctx.memory(|m| m.area_rect(extras_id))) && before.is_some()));
+     let clickable = !unlocked && input.model.clickable_regions && (place.clickable || kind == Kind::Notifications);
+@@ -324,2 +339,3 @@ fn widget(ctx: &egui::Context, state: &mut State, input: &Input, kind: Kind, out
+             Kind::Chat => chat_in_game(ui, input),
++            Kind::Stream => stream(ui, state, input, hovered, out),
+         });
+@@ -386,28 +402,42 @@ fn extras(ctx: &egui::Context, state: &mut State, input: &Input, kind: Kind, rec
+     egui::Area::new(Id::new(("overlay_extras", kind as u8))).order(Order::Foreground).pivot(pivot).fixed_pos(pos).show(ctx, |ui| {
+-        ui.horizontal(|ui| {
+-            ui.spacing_mut().item_spacing.x = 4.0;
+-            egui::Frame::none().fill(SHADE_STRONG).stroke(Stroke::new(1.0_f32, WHITE_8)).rounding(12.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| {
+-                ui.label(egui::RichText::new(name).font(bold_font(12.0)).color(TEXT_STRONG));
+-            });
+-            if small_button(ui, icon::SETTINGS, tr("Settings"), false).clicked() {
+-                out.actions.push(Action::OpenSettings);
+-            }
+-            let pin_tip = if place.pinned { tr("Hide window in game") } else { tr("Show window in game") };
+-            if small_button(ui, icon::PIN, pin_tip, place.pinned).clicked() {
+-                let mut layout = state.layout;
+-                layout.get_mut(kind).pinned = !place.pinned;
+-                set_layout(state, out, layout);
++        // (The sliders on the far side of the buttons, held to the same edge.)
++        let align = if place.right { Align::Max } else { Align::Min };
++        if kind == Kind::Stream {
++            ui.set_max_width(302.0);
++        }
++        ui.with_layout(Layout::top_down(align), |ui| {
++            ui.spacing_mut().item_spacing.y = 6.0;
++            if kind == Kind::Stream && place.bottom {
++                stream_sliders(ui, state, out);
+             }
+-            if kind == Kind::QuickActions && input.model.clickable_regions {
+-                let tip = if place.clickable { tr("Make click-through in game") } else { tr("Make clickable in game") };
+-                if small_button(ui, POINTER, tip, place.clickable).clicked() {
++            ui.horizontal(|ui| {
++                ui.spacing_mut().item_spacing.x = 4.0;
++                egui::Frame::none().fill(SHADE_STRONG).stroke(Stroke::new(1.0_f32, WHITE_8)).rounding(12.0).inner_margin(egui::Margin::symmetric(8.0, 2.0)).show(ui, |ui| {
++                    ui.label(egui::RichText::new(name).font(bold_font(12.0)).color(TEXT_STRONG));
++                });
++                if small_button(ui, icon::SETTINGS, tr("Settings"), false).clicked() {
++                    out.actions.push(Action::OpenSettings);
++                }
++                let pin_tip = if place.pinned { tr("Hide window in game") } else { tr("Show window in game") };
++                if small_button(ui, icon::PIN, pin_tip, place.pinned).clicked() {
+                     let mut layout = state.layout;
+-                    layout.get_mut(kind).clickable = !place.clickable;
++                    layout.get_mut(kind).pinned = !place.pinned;
+                     set_layout(state, out, layout);
+                 }
+-            }
+-            if small_button(ui, icon::EYE_SLASH, tr("Hide widget"), false).clicked() {
+-                let mut layout = state.layout;
+-                layout.get_mut(kind).on = false;
+-                set_layout(state, out, layout);
++                if kind == Kind::QuickActions && input.model.clickable_regions {
++                    let tip = if place.clickable { tr("Make click-through in game") } else { tr("Make clickable in game") };
++                    if small_button(ui, POINTER, tip, place.clickable).clicked() {
++                        let mut layout = state.layout;
++                        layout.get_mut(kind).clickable = !place.clickable;
++                        set_layout(state, out, layout);
++                    }
++                }
++                if small_button(ui, icon::EYE_SLASH, tr("Hide widget"), false).clicked() {
++                    let mut layout = state.layout;
++                    layout.get_mut(kind).on = false;
++                    set_layout(state, out, layout);
++                }
++            });
++            if kind == Kind::Stream && !place.bottom {
++                stream_sliders(ui, state, out);
+             }
+@@ -532,5 +562,14 @@ pub const STREAM_ROUNDING: f32 = 8.0;
+ const STREAM_LEAST: f32 = 200.0;
++/// The most see-through it gets: never lost altogether.
++pub const STREAM_CLEAREST: f32 = 0.9;
++/// Its width at "100%".
++const STREAM_WIDTH: f32 = 400.0;
+ 
+-/// The stream you're watching. Unlocked, the corner away from the screen's
+-/// edges it is held to resizes it.
++/// The most the stream's width can be, for a picture of this shape.
++fn stream_most(screen: Rect, aspect: f32) -> f32 {
++    (screen.width() * 0.75).min(screen.height() * 0.75 * aspect).max(STREAM_LEAST)
++}
++
++/// The stream you're watching. Unlocked, each of its corners resizes it (the
++/// corner across stays where it is), and so do the sliders beside it.
+ fn stream(ui: &mut Ui, state: &mut State, input: &Input, hovered: bool, out: &mut Output) {
+@@ -539,3 +578,4 @@ fn stream(ui: &mut Ui, state: &mut State, input: &Input, hovered: bool, out: &mu
+     let aspect = picture.and_then(|t| ui.ctx().tex_manager().read().meta(t).map(|m| m.size[0] as f32 / m.size[1].max(1) as f32)).unwrap_or(16.0 / 9.0).clamp(0.25, 4.0);
+-    let most = (screen.width() * 0.75).min(screen.height() * 0.75 * aspect).max(STREAM_LEAST);
++    let most = stream_most(screen, aspect);
++    state.stream_aspect = aspect;
+     let width = state.layout.stream_width.clamp(STREAM_LEAST, most).round();
+@@ -546,3 +586,3 @@ fn stream(ui: &mut Ui, state: &mut State, input: &Input, hovered: bool, out: &mu
+             if input.unlocked {
+-                egui::Image::new((t, rect.size())).rounding(STREAM_ROUNDING).paint_at(ui, rect);
++                egui::Image::new((t, rect.size())).rounding(STREAM_ROUNDING).tint(Color32::WHITE.gamma_multiply(1.0 - state.layout.stream_clear.clamp(0.0, STREAM_CLEAREST))).paint_at(ui, rect);
+             }
+@@ -567,20 +607,81 @@ fn stream(ui: &mut Ui, state: &mut State, input: &Input, hovered: bool, out: &mu
+     }
+-    let corner = pos2(if place.right { rect.left() } else { rect.right() }, if place.bottom { rect.top() } else { rect.bottom() });
+-    let inward = vec2(if place.right { 1.0 } else { -1.0 }, if place.bottom { 1.0 } else { -1.0 });
+-    let grip = ui.interact(Rect::from_two_pos(corner, corner + inward * 22.0), Id::new("overlay_stream_grip"), Sense::drag());
+-    if hovered || state.resizing {
+-        for reach in [8.0, 14.0] {
+-            let from = corner + inward * 4.0;
+-            ui.painter().line_segment([from + vec2(inward.x * reach, 0.0), from + vec2(0.0, inward.y * reach)], Stroke::new(2.0_f32, Color32::from_white_alpha(200)));
++    let mut held = false;
++    for (n, corner) in [rect.left_top(), rect.right_top(), rect.left_bottom(), rect.right_bottom()].into_iter().enumerate() {
++        let inward = vec2(if n % 2 == 0 { 1.0 } else { -1.0 }, if n < 2 { 1.0 } else { -1.0 });
++        let grip = ui.interact(Rect::from_two_pos(corner - inward * 6.0, corner + inward * 22.0), Id::new(("overlay_stream_grip", n)), Sense::drag());
++        if hovered || state.resizing {
++            let r = if grip.hovered() || grip.dragged() { 7.0 } else { 5.0 };
++            ui.painter().circle(corner + inward * 3.0, r, Color32::WHITE, Stroke::new(2.0_f32, BRAND));
++        }
++        let grip = grip.on_hover_cursor(if n == 0 || n == 3 { CursorIcon::ResizeNwSe } else { CursorIcon::ResizeNeSw });
++        if grip.dragged() {
++            held = true;
++            let x = grip.interact_pointer_pos().map_or(corner.x, |p| p.x);
++            let (across, before, from) = *state.grip.get_or_insert((rect.min + (rect.max - corner), width, x - grip.drag_delta().x));
++            let wide = (before - (x - from) * inward.x).clamp(STREAM_LEAST, most).round();
++            // (With the widget's margin.)
++            let moved = Rect::from_two_pos(across, across - inward * vec2(wide, (wide / aspect).round())).expand(8.0);
++            state.layout.stream_width = wide;
++            let w = &mut state.layout.stream;
++            w.x = (if w.right { screen.right() - moved.right() } else { moved.left() - screen.left() }).max(0.0);
++            w.y = (if w.bottom { screen.bottom() - moved.bottom() } else { moved.top() - screen.top() }).max(0.0);
+         }
+     }
+-    let grip = grip.on_hover_cursor(if place.right == place.bottom { CursorIcon::ResizeNwSe } else { CursorIcon::ResizeNeSw });
+-    if grip.dragged() {
++    if held {
+         state.resizing = true;
+-        let wider = grip.drag_delta().x * -inward.x;
+-        state.layout.stream_width = (width + wider).clamp(STREAM_LEAST, most);
+         ui.ctx().request_repaint();
+-    } else if std::mem::take(&mut state.resizing) {
++    } else if !state.sliding && std::mem::take(&mut state.resizing) {
+         out.actions.push(Action::Layout(state.layout));
+     }
++    if !held {
++        state.grip = None;
++    }
++}
++
++/// The stream's Size and Transparency, under the buttons beside it.
++fn stream_sliders(ui: &mut Ui, state: &mut State, out: &mut Output) {
++    let most = stream_most(ui.ctx().screen_rect(), state.stream_aspect.max(0.25));
++    egui::Frame::none().fill(SURFACE).stroke(Stroke::new(1.0_f32, BORDER)).rounding(12.0).inner_margin(egui::Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
++        ui.spacing_mut().item_spacing.y = 4.0;
++        let (mut wide, mut clear) = (state.layout.stream_width.clamp(STREAM_LEAST, most), state.layout.stream_clear.clamp(0.0, STREAM_CLEAREST));
++        let size = slider(ui, "size", tr("Size"), &mut wide, STREAM_LEAST..=most, |v| format!("{:.0}%", v / STREAM_WIDTH * 100.0));
++        let see = slider(ui, "clear", tr("Transparency"), &mut clear, 0.0..=STREAM_CLEAREST, |v| format!("{:.0}%", v * 100.0));
++        if size || see {
++            state.sliding = true;
++            state.resizing = true;
++            if size {
++                state.layout.stream_width = wide.round();
++            }
++            if see {
++                state.layout.stream_clear = (clear * 100.0).round() / 100.0;
++            }
++            ui.ctx().request_repaint();
++        } else if std::mem::take(&mut state.sliding) {
++            state.resizing = false;
++            out.actions.push(Action::Layout(state.layout));
++        }
++    });
++}
++
++/// A name, a track to drag or click along, and the value. True while held.
++fn slider(ui: &mut Ui, id: &str, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>, text: impl Fn(f32) -> String) -> bool {
++    let (row, _) = ui.allocate_exact_size(vec2(276.0, 24.0), Sense::hover());
++    let font = medium(12.0);
++    let label = egui::Label::new(egui::RichText::new(name).font(font.clone()).color(TEXT_DEFAULT)).truncate();
++    ui.put(Rect::from_min_size(row.min, vec2(96.0, 24.0)), |ui: &mut Ui| ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(label)).inner);
++    let track = Rect::from_min_max(pos2(row.left() + 108.0, row.top()), pos2(row.right() - 48.0, row.bottom()));
++    let resp = ui.interact(track.expand2(vec2(8.0, 0.0)), Id::new(("overlay_slider", id)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
++    let (low, high) = (*range.start(), *range.end());
++    let held = resp.is_pointer_button_down_on();
++    if let Some(p) = resp.interact_pointer_pos().filter(|_| held || resp.clicked()) {
++        *value = low + ((p.x - track.left()) / track.width()).clamp(0.0, 1.0) * (high - low);
++    }
++    let part = ((*value - low) / (high - low).max(f32::EPSILON)).clamp(0.0, 1.0);
++    let (y, x) = (track.center().y, track.left() + part * track.width());
++    let bar = |from: f32, to: f32| Rect::from_min_max(pos2(from, y - 3.0), pos2(to, y + 3.0));
++    ui.painter().rect_filled(bar(track.left(), track.right()), 3.0, WHITE_16);
++    ui.painter().rect_filled(bar(track.left(), x), 3.0, BRAND);
++    ui.painter().circle_filled(pos2(x, y), 8.0, Color32::WHITE);
++    ui.painter().text(row.right_center(), Align2::RIGHT_CENTER, text(*value), font, TEXT_STRONG);
++    held || resp.clicked()
+ }
+diff --git a/apps/rustcord/src/voice_call.rs b/apps/rustcord/src/voice_call.rs
+index 37ad550..32cc6d0 100644
+--- a/apps/rustcord/src/voice_call.rs
++++ b/apps/rustcord/src/voice_call.rs
+@@ -322,2 +322,4 @@ pub struct OverlayLayout {
+     pub stream_width: f32,
++    /// How much of the game shows through the stream, 0 to 0.9.
++    pub stream_clear: f32,
+ }
+@@ -335,2 +337,3 @@ impl Default for OverlayLayout {
+             stream_width: 400.0,
++            stream_clear: 0.0,
+         }
+@@ -368,3 +371,3 @@ impl OverlayLayout {
+         }
+-        self.stream_width = fresh.stream_width;
++        (self.stream_width, self.stream_clear) = (fresh.stream_width, fresh.stream_clear);
+     }
