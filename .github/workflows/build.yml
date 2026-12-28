@@ -1,5 +1,6 @@
-# RustCord 0.4.58 + stream.patch (stream picture in picture in the game overlay)
-# + drag.patch (dragging widgets on Windows), Windows x64.
+# RustCord 0.4.61 + the stream picture in picture in the game overlay, Windows x64:
+# stream.patch (the widget), drag.patch (dragging on Windows),
+# more.patch (size, transparency, and what 0.4.61 needs).
 # The source comes from the official repository, VRonGitHub/RustCord.
 name: RustCord PiP
 
@@ -17,7 +18,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: VRonGitHub/RustCord
-          ref: 358c6dc0c680078f2dae6f3255059c249d4172ec
+          ref: 906001c6cb2ccf3c6ea64bffd560b4830264650b
           persist-credentials: false
 
       - uses: actions/checkout@v7
@@ -28,12 +29,24 @@ jobs:
       - name: Add the Stream widget
         shell: bash
         run: |
-          for p in stream drag; do
+          for p in stream drag more; do
             git -C pip show HEAD:$p.patch > "$RUNNER_TEMP/$p.patch"
-            git apply --cached "$RUNNER_TEMP/$p.patch"
           done
-          git checkout-index -f -a
+          git config core.autocrlf false
+          git rm -r -q --cached .
+          git reset -q --hard
+          # (Made for 0.4.58: what no longer fits is in more.patch.)
+          git apply --reject "$RUNNER_TEMP/stream.patch" || true
+          find apps -name '*.rej' -delete
+          git add apps
+          git apply --cached "$RUNNER_TEMP/drag.patch"
+          git apply --cached "$RUNNER_TEMP/more.patch"
           git diff --cached --stat
+          # Exactly the code that was tested.
+          test "$(git write-tree)" = 89077fbaf9a04b3433c3e2fd079874eb3a154aa0
+          git config core.autocrlf true
+          git ls-files -z | xargs -0 rm -f
+          git checkout-index -f -a
 
       - name: Install NASM
         run: |
